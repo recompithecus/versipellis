@@ -8,7 +8,12 @@
 #include <csignal>
 #include <ucontext.h>
 #endif
+#if defined(__x86_64__) || defined(_M_X64)
 #include <xmmintrin.h>
+#elif defined(__aarch64__) && defined(__linux__)
+#include <asm/sigcontext.h>
+#include <rex/platform/fpscr.h>
+#endif
 
 std::atomic<uint64_t> g_kameo_fp_exception_count{0};
 std::atomic<uint32_t> g_kameo_fp_last_code{0};
@@ -50,6 +55,7 @@ void GuestFpExceptionHandler(int /*sig*/, siginfo_t* si, void* ctx) {
         case FPE_FLTINV:
         case FPE_FLTSUB: {
             auto* uc = static_cast<ucontext_t*>(ctx);
+#if defined(__x86_64__) || defined(_M_X64)
             const uint32_t mxcsr = uc->uc_mcontext.fpregs->mxcsr;
             g_kameo_fp_exception_count.fetch_add(1, std::memory_order_relaxed);
             g_kameo_fp_last_code.store(static_cast<uint32_t>(si->si_code),
@@ -60,6 +66,30 @@ void GuestFpExceptionHandler(int /*sig*/, siginfo_t* si, void* ctx) {
                 std::memory_order_release);
             // The status bits (0-5) are cleared too, or the next FP op faults again at once.
             uc->uc_mcontext.fpregs->mxcsr = (mxcsr & ~0x003Fu) | _MM_MASK_MASK;
+#elif defined(__aarch64__) && defined(__linux__)
+            // The kernel restores FPCR/FPSR from its FPSIMD signal record.
+            // Preserve rounding and flush modes set by the SDK; only disable
+            // traps and clear the cumulative exception flags, not saturation.
+            auto& records = uc->uc_mcontext.__reserved;
+            for (size_t i = 0; i + sizeof(_aarch64_ctx) <= sizeof(records);) {
+                const auto* header = reinterpret_cast<const _aarch64_ctx*>(records + i);
+                if (header->size < sizeof(*header) || header->size % 16 != 0 ||
+                    header->size > sizeof(records) - i) break;
+                if (header->magic == FPSIMD_MAGIC && header->size == sizeof(fpsimd_context)) {
+                    auto* fp = reinterpret_cast<fpsimd_context*>(records + i);
+                    g_kameo_fp_exception_count.fetch_add(1, std::memory_order_relaxed);
+                    g_kameo_fp_last_code.store(static_cast<uint32_t>(si->si_code),
+                                               std::memory_order_release);
+                    g_kameo_fp_last_mxcsr.store(fp->fpcr, std::memory_order_release);
+                    g_kameo_fp_last_rip.store(uc->uc_mcontext.pc, std::memory_order_release);
+                    rex::platform::FPSCRPlatform::InitHostExceptions(fp->fpcr);
+                    constexpr uint32_t kFpsrExceptionFlags = 0x9Fu;
+                    fp->fpsr &= ~kFpsrExceptionFlags;
+                    break;
+                }
+                i += header->size;
+            }
+#endif
             break;
         }
         default:
